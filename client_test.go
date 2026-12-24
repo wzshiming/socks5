@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -152,7 +153,12 @@ func TestDialOutlivesContext(t *testing.T) {
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	for _, size := range []int{0, 1, 1200, 9000, 60000} {
+	sizes := []int{0, 1, 1200, 9000}
+	// macOS sends no datagram of more than 9216 bytes, unless net.inet.udp.maxdgram is raised.
+	if runtime.GOOS != "darwin" {
+		sizes = append(sizes, 60000)
+	}
+	for _, size := range sizes {
 		payload := bytes.Repeat([]byte{byte(size)}, size)
 		if n, err := conn.Write(payload); n != size || err != nil {
 			t.Fatalf("wrote %d of %d bytes: %v", n, size, err)
