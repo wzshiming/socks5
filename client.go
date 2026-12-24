@@ -332,7 +332,8 @@ func (d *Dialer) connectCommand(conn net.Conn, cmd Command, address string) (net
 
 func (d *Dialer) readReply(conn net.Conn) (net.Addr, error) {
 	var header [3]byte
-	_, err := io.ReadFull(conn, header[:])
+	// A proxy that refuses may send no more than the code.
+	n, err := io.ReadAtLeast(conn, header[:], 2)
 	if err != nil {
 		return nil, err
 	}
@@ -345,6 +346,9 @@ func (d *Dialer) readReply(conn net.Conn) (net.Addr, error) {
 		return nil, fmt.Errorf("unknown error %s", reply(header[1]).String())
 	}
 
+	if _, err := io.ReadFull(conn, header[n:]); err != nil {
+		return nil, err
+	}
 	return readAddr(conn)
 }
 

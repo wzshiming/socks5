@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -504,6 +505,30 @@ func TestUDPTargetAllocations(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Errorf("telling the target takes %v allocations", allocs)
+	}
+}
+
+// A proxy that refuses may close the conn after the code of its reply.
+func TestDialRefusedInShort(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		near, far := net.Pipe()
+		go func() {
+			defer far.Close()
+			io.ReadFull(far, make([]byte, 3))
+			far.Write([]byte{socks5Version, byte(noAuth)})
+			io.ReadFull(far, make([]byte, 3))
+			readAddr(far)
+			far.Write([]byte{socks5Version, byte(hostUnreachable)})
+		}()
+		dialer := &Dialer{ProxyDial: func(context.Context, string, string) (net.Conn, error) { return near, nil }}
+		conn, err := dialer.Dial(network, "192.0.2.1:80")
+		if err == nil {
+			conn.Close()
+			t.Fatalf("the dial of %s succeeds", network)
+		}
+		if want := hostUnreachable.String(); !strings.Contains(err.Error(), want) {
+			t.Errorf("the dial of %s fails with %q, want %q in it", network, err, want)
+		}
 	}
 }
 
