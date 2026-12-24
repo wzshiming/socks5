@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"reflect"
 	"runtime"
@@ -171,15 +172,6 @@ func readBytes(r io.Reader) ([]byte, error) {
 	return bytes, nil
 }
 
-func writeBytes(w io.Writer, b []byte) error {
-	_, err := w.Write([]byte{byte(len(b))})
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(b)
-	return err
-}
-
 func readByte(r io.Reader) (byte, error) {
 	var buf [1]byte
 	_, err := r.Read(buf[:])
@@ -231,72 +223,60 @@ func readAddr(r io.Reader) (*address, error) {
 	return address, nil
 }
 
-func writeAddr(w io.Writer, addr *address) error {
+// appendAddr appends addr, the IPv4 wildcard if it has neither an IP nor a name.
+func appendAddr(b []byte, addr *address) ([]byte, error) {
 	if addr == nil {
-		_, err := w.Write([]byte{ipv4Address, 0, 0, 0, 0, 0, 0})
-		if err != nil {
-			return err
-		}
-		return nil
+		addr = &address{}
 	}
-	if addr.IP != nil {
-		if ip4 := addr.IP.To4(); ip4 != nil {
-			_, err := w.Write([]byte{ipv4Address})
-			if err != nil {
-				return err
-			}
-			_, err = w.Write(ip4)
-			if err != nil {
-				return err
-			}
-		} else if ip6 := addr.IP.To16(); ip6 != nil {
-			_, err := w.Write([]byte{ipv6Address})
-			if err != nil {
-				return err
-			}
-			_, err = w.Write(ip6)
-			if err != nil {
-				return err
-			}
-		} else {
-			_, err := w.Write([]byte{ipv4Address, 0, 0, 0, 0})
-			if err != nil {
-				return err
-			}
-		}
-	} else if addr.Name != "" {
+	if ip4 := addr.IP.To4(); ip4 != nil {
+		b = append(append(b, ipv4Address), ip4...)
+	} else if ip6 := addr.IP.To16(); ip6 != nil {
+		b = append(append(b, ipv6Address), ip6...)
+	} else if addr.IP == nil && addr.Name != "" {
 		if len(addr.Name) > 255 {
-			return errStringTooLong
+			return nil, errStringTooLong
 		}
-		_, err := w.Write([]byte{fqdnAddress, byte(len(addr.Name))})
-		if err != nil {
-			return err
-		}
-		_, err = w.Write([]byte(addr.Name))
-		if err != nil {
-			return err
-		}
+		b = append(append(b, fqdnAddress, byte(len(addr.Name))), addr.Name...)
 	} else {
-		_, err := w.Write([]byte{ipv4Address, 0, 0, 0, 0})
-		if err != nil {
-			return err
-		}
+		b = append(b, ipv4Address, 0, 0, 0, 0)
 	}
-	var p [2]byte
-	binary.BigEndian.PutUint16(p[:], uint16(addr.Port))
-	_, err := w.Write(p[:])
-	return err
+	return append(b, byte(addr.Port>>8), byte(addr.Port)), nil
+}
+
+// appendAddrPort appends addr as appendAddr does.
+func appendAddrPort(b []byte, addr netip.AddrPort) []byte {
+	ip := addr.Addr().Unmap()
+	switch {
+	case ip.Is4():
+		ip4 := ip.As4()
+		b = append(append(b, ipv4Address), ip4[:]...)
+	case ip.Is6():
+		ip6 := ip.As16()
+		b = append(append(b, ipv6Address), ip6[:]...)
+	default:
+		b = append(b, ipv4Address, 0, 0, 0, 0)
+	}
+	return append(b, byte(addr.Port()>>8), byte(addr.Port()))
+}
+
+func appendAddrWithStr(b []byte, addr string) ([]byte, error) {
+	host, port, err := splitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return appendAddr(b, &address{IP: ip, Port: port})
+	}
+	return appendAddr(b, &address{Name: host, Port: port})
 }
 
 func writeAddrWithStr(w io.Writer, addr string) error {
-	host, port, err := splitHostPort(addr)
+	b, err := appendAddrWithStr(nil, addr)
 	if err != nil {
 		return err
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return writeAddr(w, &address{IP: ip, Port: port})
-	}
-	return writeAddr(w, &address{Name: host, Port: port})
+	_, err = w.Write(b)
+	return err
 }
 
 func splitHostPort(address string) (string, int, error) {
@@ -308,10 +288,17 @@ func splitHostPort(address string) (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	if 0 > portnum || portnum > 0xffff {
-		return "", 0, errors.New("port number out of range " + port)
+	if err := checkPort(portnum); err != nil {
+		return "", 0, err
 	}
 	return host, portnum, nil
+}
+
+func checkPort(port int) error {
+	if 0 > port || port > 0xffff {
+		return errors.New("port number out of range " + strconv.Itoa(port))
+	}
+	return nil
 }
 
 // isClosedConnError reports whether err is an error from use of a closed

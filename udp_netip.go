@@ -1,69 +1,60 @@
 package socks5
 
 import (
-	"bytes"
+	"errors"
 	"net"
 	"net/netip"
 )
 
+var errNotIPAddress = errors.New("source of the datagram is not an IP address")
+
 // ReadFromUDPAddrPort implements the net.UDPConn ReadFromUDPAddrPort method.
 func (c *UDPConn) ReadFromUDPAddrPort(b []byte) (n int, addr netip.AddrPort, err error) {
-	udpConn, ok := c.PacketConn.(*net.UDPConn)
-	if !ok {
-		return 0, addr, errUnsupportedMethod
+	n, addr, _, err = c.readFromUDPAddrPort(b)
+	if err == nil && !addr.IsValid() {
+		err = errNotIPAddress
 	}
-	var a *address
-	for {
-		n, addr, err = udpConn.ReadFromUDPAddrPort(c.bufRead[:])
-		if err != nil {
-			return 0, addr, err
-		}
-		if n < len(c.prefix) || addr.String() != c.proxyAddress.String() {
-			continue
-		}
-		buf := bytes.NewBuffer(c.bufRead[len(c.prefix):n])
-		a, err = readAddr(buf)
-		if err != nil {
-			continue
-		}
-		n = copy(b, buf.Bytes())
-		break
-	}
-	netipaddr, err := netip.ParseAddr(a.IP.String())
 	if err != nil {
 		return 0, addr, err
 	}
-	return n, netip.AddrPortFrom(netipaddr, uint16(a.Port)), nil
+	return n, addr, nil
+}
+
+func (c *UDPConn) readFromUDPAddrPort(p []byte) (n int, addr netip.AddrPort, name string, err error) {
+	udpConn, ok := c.PacketConn.(*net.UDPConn)
+	if !ok {
+		return 0, addr, "", errUnsupportedMethod
+	}
+	return receive(p, socketTruncates, func(b []byte) (int, bool, error) {
+		n, from, err := udpConn.ReadFromUDPAddrPort(b)
+		return n, unmap(from) == c.proxyAddrPort, err
+	})
 }
 
 // ReadMsgUDPAddrPort implements the net.UDPConn ReadMsgUDPAddrPort method.
 func (c *UDPConn) ReadMsgUDPAddrPort(b, oob []byte) (n, oobn, flags int, addr netip.AddrPort, err error) {
-	udpConn, ok := c.PacketConn.(*net.UDPConn)
-	if !ok {
-		return 0, 0, 0, addr, errUnsupportedMethod
+	n, oobn, flags, addr, _, err = c.readMsgUDPAddrPort(b, oob)
+	if err == nil && !addr.IsValid() {
+		err = errNotIPAddress
 	}
-	var a *address
-	for {
-		n, oobn, flags, addr, err = udpConn.ReadMsgUDPAddrPort(c.bufRead[:], oob)
-		if err != nil {
-			return 0, 0, 0, addr, err
-		}
-		if n < len(c.prefix) || addr.String() != c.proxyAddress.String() {
-			continue
-		}
-		buf := bytes.NewBuffer(c.bufRead[len(c.prefix):n])
-		a, err = readAddr(buf)
-		if err != nil {
-			continue
-		}
-		n = copy(b, buf.Bytes())
-		break
-	}
-	netipaddr, err := netip.ParseAddr(a.IP.String())
 	if err != nil {
 		return 0, 0, 0, addr, err
 	}
-	return n, oobn, flags, netip.AddrPortFrom(netipaddr, uint16(a.Port)), nil
+	return n, oobn, flags, addr, nil
+}
+
+func (c *UDPConn) readMsgUDPAddrPort(p, oob []byte) (n, oobn, flags int, addr netip.AddrPort, name string, err error) {
+	udpConn, ok := c.PacketConn.(*net.UDPConn)
+	if !ok {
+		return 0, 0, 0, addr, "", errUnsupportedMethod
+	}
+	// The flags would tell of a datagram cut off, which depends on the buffer.
+	n, addr, name, err = receive(p, false, func(b []byte) (n int, proxy bool, err error) {
+		var from netip.AddrPort
+		n, oobn, flags, from, err = udpConn.ReadMsgUDPAddrPort(b, oob)
+		return n, unmap(from) == c.proxyAddrPort, err
+	})
+	return n, oobn, flags, addr, name, err
 }
 
 // WriteToUDPAddrPort implements the net.UDPConn WriteToUDPAddrPort method.
@@ -72,24 +63,13 @@ func (c *UDPConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (n int, err 
 	if !ok {
 		return 0, errUnsupportedMethod
 	}
-	buf := bytes.NewBuffer(c.bufWrite[:0])
-	buf.Write(c.prefix)
-	err = writeAddrWithStr(buf, addr.String())
-	if err != nil {
-		return 0, err
+	if !addr.IsValid() {
+		return 0, errMissingAddress
 	}
-	_, err = buf.Write(b)
-	if err != nil {
-		return 0, err
-	}
-
-	netipaddrport, err := netip.ParseAddrPort(c.proxyAddress.String())
-	if err != nil {
-		return 0, err
-	}
-
-	data := buf.Bytes()
-	_, err = udpConn.WriteToUDPAddrPort(data, netipaddrport)
+	err = send(b, func(b []byte) ([]byte, error) { return appendAddrPort(b, addr), nil }, func(b []byte) error {
+		_, err := udpConn.WriteToUDPAddrPort(b, c.proxyAddrPort)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -102,26 +82,13 @@ func (c *UDPConn) WriteMsgUDPAddrPort(b, oob []byte, addr netip.AddrPort) (n, oo
 	if !ok {
 		return 0, 0, errUnsupportedMethod
 	}
-
-	buf := bytes.NewBuffer(c.bufWrite[:0])
-	buf.Write(c.prefix)
-	err = writeAddrWithStr(buf, addr.String())
-	if err != nil {
-		return 0, 0, err
+	if !addr.IsValid() {
+		return 0, 0, errMissingAddress
 	}
-
-	_, err = buf.Write(b)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	netipaddrport, err := netip.ParseAddrPort(c.proxyAddress.String())
-	if err != nil {
-		return 0, 0, err
-	}
-
-	data := buf.Bytes()
-	_, _, err = udpConn.WriteMsgUDPAddrPort(data, oob, netipaddrport)
+	err = send(b, func(b []byte) ([]byte, error) { return appendAddrPort(b, addr), nil }, func(b []byte) error {
+		_, _, err := udpConn.WriteMsgUDPAddrPort(b, oob, c.proxyAddrPort)
+		return err
+	})
 	if err != nil {
 		return 0, 0, err
 	}

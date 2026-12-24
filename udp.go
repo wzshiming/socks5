@@ -1,22 +1,31 @@
 package socks5
 
 import (
-	"bytes"
 	"errors"
 	"net"
+	"net/netip"
+	"runtime"
+	"sync"
 	"time"
 )
 
 var (
 	errUnsupportedMethod = errors.New("unsupported method")
+	errMissingAddress    = errors.New("missing address")
 )
 
+// socketTruncates is whether a socket cuts off a datagram that does not fit, in place of failing its read as on Windows.
+const socketTruncates = runtime.GOOS != "windows"
+
+// udpBuffers are the buffers of the datagrams of UDPConn, each lent for one read or write.
+var udpBuffers = sync.Pool{New: func() interface{} { return new([]byte) }}
+
+// UDPConn is a UDP association. Its reads and writes may run concurrently.
 type UDPConn struct {
-	bufRead       [maxUdpPacket]byte
-	bufWrite      [maxUdpPacket]byte
-	proxyAddress  *net.UDPAddr
+	proxyAddress *net.UDPAddr
+	// proxyAddrPort is proxyAddress, an IPv4-mapped IP unmapped.
+	proxyAddrPort netip.AddrPort
 	defaultTarget *net.UDPAddr
-	prefix        []byte
 	control       net.Conn
 	net.PacketConn
 }
@@ -63,8 +72,8 @@ func newUDPConn(raw net.PacketConn, proxyAddress net.Addr, defaultTarget net.Add
 	conn := &UDPConn{
 		PacketConn:    raw,
 		proxyAddress:  proxyAddr,
+		proxyAddrPort: unmap(proxyAddr.AddrPort()),
 		defaultTarget: defaultTargetAddr,
-		prefix:        []byte{0, 0, 0},
 		control:       control,
 	}
 	return conn, nil
@@ -79,109 +88,175 @@ func (c *UDPConn) Close() error {
 	return err
 }
 
+func unmap(addr netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+}
+
+// isProxy tells whether a datagram from addr is from the relay of the proxy.
+func (c *UDPConn) isProxy(addr net.Addr) bool {
+	if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil {
+		return unmap(udpAddr.AddrPort()) == c.proxyAddrPort
+	}
+	return addr != nil && addr.String() == c.proxyAddress.String()
+}
+
+// receive calls read, which reads a datagram and tells whether it is from the proxy, until that is one with a payload
+// to return, and returns its payload in p and its source: an IP and a port, or a name with the port alone. It passes over
+// fragments, which RFC 1928 has to be dropped where they are not put together.
+//
+// truncates tells that read may be given a buffer that cuts the datagram off behind what p takes, not one for any datagram.
+func receive(p []byte, truncates bool, read func(b []byte) (n int, proxy bool, err error)) (n int, addr netip.AddrPort, name string, err error) {
+	// p itself takes the header as well, when it holds any datagram.
+	b := p
+	if len(p) < maxUdpPacket {
+		size := len(p) + maxHeaderSize
+		if size > maxUdpPacket || !truncates {
+			size = maxUdpPacket
+		}
+		buffer := udpBuffers.Get().(*[]byte)
+		defer udpBuffers.Put(buffer)
+		if cap(*buffer) < size {
+			*buffer = make([]byte, size)
+		}
+		b = (*buffer)[:cap(*buffer)]
+	}
+	for {
+		n, proxy, err := read(b)
+		if err != nil {
+			return 0, netip.AddrPort{}, "", err
+		}
+		if !proxy || n < 3 || b[2] != 0 {
+			continue
+		}
+		addr, name, payload, ok := parseAddr(b[3:n])
+		if !ok {
+			continue
+		}
+		return copy(p, payload), addr, name, nil
+	}
+}
+
+// parseAddr parses the address b starts with, and returns the rest of b.
+func parseAddr(b []byte) (addr netip.AddrPort, name string, rest []byte, ok bool) {
+	if len(b) < 2 {
+		return addr, "", nil, false
+	}
+	start, end := 1, 0
+	switch b[0] {
+	case ipv4Address:
+		end = start + net.IPv4len
+	case ipv6Address:
+		end = start + net.IPv6len
+	case fqdnAddress:
+		start = 2
+		end = start + int(b[1])
+	}
+	if end == 0 || len(b) < end+2 {
+		return addr, "", nil, false
+	}
+	var ip netip.Addr
+	if b[0] == fqdnAddress {
+		name = string(b[start:end])
+	} else {
+		ip, _ = netip.AddrFromSlice(b[start:end])
+	}
+	port := uint16(b[end])<<8 | uint16(b[end+1])
+	return netip.AddrPortFrom(ip.Unmap(), port), name, b[end+2:], true
+}
+
+// send calls write with p behind the header that addr, which appends its address, completes.
+func send(p []byte, addr func(b []byte) ([]byte, error), write func(b []byte) error) error {
+	buffer := udpBuffers.Get().(*[]byte)
+	defer udpBuffers.Put(buffer)
+	b, err := addr(append((*buffer)[:0], 0, 0, 0))
+	if err != nil {
+		return err
+	}
+	b = append(b, p...)
+	*buffer = b
+	return write(b)
+}
+
+// appendNetAddr appends addr to b, as an IP or as the name it has.
+func appendNetAddr(b []byte, addr net.Addr) ([]byte, error) {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a != nil {
+			if err := checkPort(a.Port); err != nil {
+				return nil, err
+			}
+			return appendAddrPort(b, a.AddrPort()), nil
+		}
+	case *address:
+		if a != nil {
+			if err := checkPort(a.Port); err != nil {
+				return nil, err
+			}
+			return appendAddr(b, a)
+		}
+	}
+	return appendAddrWithStr(b, addr.String())
+}
+
+// udpAddr is addr as a *net.UDPAddr, whose IP is nil for a name.
+func udpAddr(addr netip.AddrPort) *net.UDPAddr {
+	return &net.UDPAddr{IP: addr.Addr().AsSlice(), Port: int(addr.Port())}
+}
+
 // ReadFrom implements the net.PacketConn ReadFrom method.
 func (c *UDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	for {
-		n, addr, err = c.PacketConn.ReadFrom(c.bufRead[:])
-		if err != nil {
-			return 0, nil, err
-		}
-		if n < len(c.prefix) || addr.String() != c.proxyAddress.String() {
-			continue
-		}
-		buf := bytes.NewBuffer(c.bufRead[len(c.prefix):n])
-		a, err := readAddr(buf)
-		if err != nil {
-			continue
-		}
-		n = copy(p, buf.Bytes())
-		return n, a, nil
+	// Any other net.PacketConn may fail a read of a datagram that does not fit.
+	udpConn, _ := c.PacketConn.(*net.UDPConn)
+	n, source, name, err := receive(p, udpConn != nil && socketTruncates, func(b []byte) (int, bool, error) {
+		n, from, err := c.PacketConn.ReadFrom(b)
+		return n, err == nil && c.isProxy(from), err
+	})
+	if err != nil {
+		return 0, nil, err
 	}
+	return n, &address{Name: name, IP: source.Addr().AsSlice(), Port: int(source.Port())}, nil
 }
 
 // ReadFromUDP implements the net.UDPConn ReadFromUDP method.
 func (c *UDPConn) ReadFromUDP(p []byte) (n int, addr *net.UDPAddr, err error) {
-	udpConn, ok := c.PacketConn.(*net.UDPConn)
-	if !ok {
-		return 0, nil, errUnsupportedMethod
+	n, source, _, err := c.readFromUDPAddrPort(p)
+	if err != nil {
+		return 0, nil, err
 	}
-	for {
-		n, addr, err = udpConn.ReadFromUDP(c.bufRead[:])
-		if err != nil {
-			return 0, nil, err
-		}
-		if n < len(c.prefix) || addr.String() != c.proxyAddress.String() {
-			continue
-		}
-		buf := bytes.NewBuffer(c.bufRead[len(c.prefix):n])
-		a, err := readAddr(buf)
-		if err != nil {
-			continue
-		}
-		n = copy(p, buf.Bytes())
-		return n, &net.UDPAddr{
-			IP:   a.IP,
-			Port: a.Port,
-		}, nil
-	}
+	return n, udpAddr(source), nil
 }
 
 // WriteTo implements the net.PacketConn WriteTo method.
 func (c *UDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	buf := bytes.NewBuffer(c.bufWrite[:0])
-	buf.Write(c.prefix)
-	err = writeAddrWithStr(buf, addr.String())
+	err = send(p, func(b []byte) ([]byte, error) { return appendNetAddr(b, addr) }, func(b []byte) error {
+		_, err := c.PacketConn.WriteTo(b, c.proxyAddress)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	n, err = buf.Write(p)
-	if err != nil {
-		return 0, err
-	}
-
-	data := buf.Bytes()
-	_, err = c.PacketConn.WriteTo(data, c.proxyAddress)
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
+	return len(p), nil
 }
 
 // WriteToUDP implements the net.UDPConn WriteToUDP method.
 func (c *UDPConn) WriteToUDP(p []byte, addr *net.UDPAddr) (n int, err error) {
-	udpConn, ok := c.PacketConn.(*net.UDPConn)
-	if !ok {
+	if _, ok := c.PacketConn.(*net.UDPConn); !ok {
 		return 0, errUnsupportedMethod
 	}
-	buf := bytes.NewBuffer(c.bufWrite[:0])
-	buf.Write(c.prefix)
-	err = writeAddrWithStr(buf, addr.String())
-	if err != nil {
-		return 0, err
-	}
-	n, err = buf.Write(p)
-	if err != nil {
-		return 0, err
-	}
-
-	data := buf.Bytes()
-	_, err = udpConn.WriteToUDP(data, c.proxyAddress)
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
+	return c.WriteTo(p, addr)
 }
 
 // Read implements the net.Conn Read method.
 func (c *UDPConn) Read(b []byte) (int, error) {
-	n, addr, err := c.ReadFrom(b)
-	if err != nil {
-		return 0, err
+	for {
+		n, addr, err := c.ReadFrom(b)
+		if err != nil {
+			return 0, err
+		}
+		if addr.String() == c.defaultTarget.String() {
+			return n, nil
+		}
 	}
-	if addr.String() != c.defaultTarget.String() {
-		return c.Read(b)
-	}
-	return n, nil
 }
 
 // Write implements the net.Conn Write method.
@@ -241,30 +316,11 @@ func (c *UDPConn) SetWriteDeadline(t time.Time) error {
 
 // ReadMsgUDP implements the net.UDPConn ReadMsgUDP method.
 func (c *UDPConn) ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *net.UDPAddr, err error) {
-	udpConn, ok := c.PacketConn.(*net.UDPConn)
-	if !ok {
-		return 0, 0, 0, nil, errUnsupportedMethod
+	n, oobn, flags, source, _, err := c.readMsgUDPAddrPort(b, oob)
+	if err != nil {
+		return 0, 0, 0, nil, err
 	}
-
-	for {
-		n, oobn, flags, addr, err = udpConn.ReadMsgUDP(c.bufRead[:], oob)
-		if err != nil {
-			return 0, 0, 0, nil, err
-		}
-		if n < len(c.prefix) || addr.String() != c.proxyAddress.String() {
-			continue
-		}
-		buf := bytes.NewBuffer(c.bufRead[len(c.prefix):n])
-		a, err := readAddr(buf)
-		if err != nil {
-			continue
-		}
-		n = copy(b, buf.Bytes())
-		return n, oobn, flags, &net.UDPAddr{
-			IP:   a.IP,
-			Port: a.Port,
-		}, nil
-	}
+	return n, oobn, flags, udpAddr(source), nil
 }
 
 // WriteMsgUDP implements the net.UDPConn WriteMsgUDP method.
@@ -273,19 +329,13 @@ func (c *UDPConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn int, er
 	if !ok {
 		return 0, 0, errUnsupportedMethod
 	}
-
-	buf := bytes.NewBuffer(c.bufWrite[:0])
-	buf.Write(c.prefix)
-	err = writeAddrWithStr(buf, addr.String())
-	if err != nil {
-		return 0, 0, err
+	if addr == nil {
+		return 0, 0, errMissingAddress
 	}
-	_, err = buf.Write(b)
-	if err != nil {
-		return 0, 0, err
-	}
-	data := buf.Bytes()
-	_, _, err = udpConn.WriteMsgUDP(data, oob, c.proxyAddress)
+	err = send(b, func(b []byte) ([]byte, error) { return appendNetAddr(b, addr) }, func(b []byte) error {
+		_, _, err := udpConn.WriteMsgUDP(b, oob, c.proxyAddress)
+		return err
+	})
 	if err != nil {
 		return 0, 0, err
 	}
