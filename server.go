@@ -648,12 +648,13 @@ func (s *Server) context() context.Context {
 	return s.Context
 }
 
+// sendReply writes a reply at once, so that it takes one packet.
 func sendReply(w io.Writer, resp reply, addr *address) error {
-	_, err := w.Write([]byte{socks5Version, byte(resp), 0})
+	b, err := appendAddr([]byte{socks5Version, byte(resp), 0}, addr)
 	if err != nil {
 		return err
 	}
-	err = writeAddr(w, addr)
+	_, err = w.Write(b)
 	return err
 }
 

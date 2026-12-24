@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"time"
 )
 
@@ -122,15 +123,6 @@ func (d *Dialer) do(ctx context.Context, cmd Command, address string) (net.Conn,
 		return nil, err
 	}
 
-	c, err := d.connect(ctx, conn, cmd, address)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return c, nil
-}
-
-func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, address string) (net.Conn, error) {
 	if d.Timeout != 0 {
 		deadline := time.Now().Add(d.Timeout)
 		if d, ok := ctx.Deadline(); !ok || deadline.Before(d) {
@@ -139,6 +131,49 @@ func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, addres
 			ctx = subCtx
 		}
 	}
+	stop := closeOnDone(ctx, conn)
+	c, err := d.connect(ctx, conn, cmd, address)
+	if stop() {
+		if c != nil {
+			_ = c.Close()
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			// The error of the deadline of conn, which passes at the same time.
+			return nil, &net.OpError{Op: "read", Net: "tcp", Source: conn.LocalAddr(), Addr: conn.RemoteAddr(), Err: os.ErrDeadlineExceeded}
+		}
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+// closeOnDone closes conn once ctx is done, which ends the handshake on it, whether or not conn has deadlines, until stop
+// is called, which tells whether it did.
+func closeOnDone(ctx context.Context, conn net.Conn) (stop func() bool) {
+	if ctx.Done() == nil {
+		return func() bool { return false }
+	}
+	stopped := make(chan struct{})
+	closed := make(chan bool, 1)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+			closed <- true
+		case <-stopped:
+			closed <- false
+		}
+	}()
+	return func() bool {
+		close(stopped)
+		return <-closed
+	}
+}
+
+func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, address string) (net.Conn, error) {
 	if deadline, ok := ctx.Deadline(); ok && !deadline.IsZero() {
 		conn.SetDeadline(deadline)
 		defer conn.SetDeadline(time.Time{})
@@ -220,20 +255,14 @@ func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, addres
 }
 
 func (d *Dialer) connectAuth(conn net.Conn) error {
-	_, err := conn.Write([]byte{socks5Version})
+	// Each message is written at once, so that it takes one packet.
+	methods := []byte{socks5Version, 1, byte(noAuth)}
+	if d.Username != "" {
+		methods = []byte{socks5Version, 2, byte(noAuth), byte(userAuth)}
+	}
+	_, err := conn.Write(methods)
 	if err != nil {
 		return err
-	}
-	if d.Username == "" {
-		err = writeBytes(conn, []byte{byte(noAuth)})
-		if err != nil {
-			return err
-		}
-	} else {
-		err = writeBytes(conn, []byte{byte(noAuth), byte(userAuth)})
-		if err != nil {
-			return err
-		}
 	}
 
 	var header [2]byte
@@ -259,15 +288,9 @@ func (d *Dialer) connectAuth(conn net.Conn) error {
 		if len(d.Username) == 0 || len(d.Username) > 255 || len(d.Password) == 0 || len(d.Password) > 255 {
 			return errors.New("invalid username/password")
 		}
-		_, err = conn.Write([]byte{userAuthVersion})
-		if err != nil {
-			return err
-		}
-		err = writeBytes(conn, []byte(d.Username))
-		if err != nil {
-			return err
-		}
-		err = writeBytes(conn, []byte(d.Password))
+		auth := append([]byte{userAuthVersion, byte(len(d.Username))}, d.Username...)
+		auth = append(append(auth, byte(len(d.Password))), d.Password...)
+		_, err = conn.Write(auth)
 		if err != nil {
 			return err
 		}
@@ -287,11 +310,11 @@ func (d *Dialer) connectAuth(conn net.Conn) error {
 }
 
 func (d *Dialer) connectCommand(conn net.Conn, cmd Command, address string) (net.Addr, error) {
-	_, err := conn.Write([]byte{socks5Version, byte(cmd), 0})
+	request, err := appendAddrWithStr([]byte{socks5Version, byte(cmd), 0}, address)
 	if err != nil {
 		return nil, err
 	}
-	err = writeAddrWithStr(conn, address)
+	_, err = conn.Write(request)
 	if err != nil {
 		return nil, err
 	}
