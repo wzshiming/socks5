@@ -137,17 +137,22 @@ func (d *Dialer) do(ctx context.Context, cmd Command, address string) (net.Conn,
 		if c != nil {
 			_ = c.Close()
 		}
-		if ctx.Err() == context.DeadlineExceeded {
-			// The error of the deadline of conn, which passes at the same time.
-			return nil, &net.OpError{Op: "read", Net: "tcp", Source: conn.LocalAddr(), Addr: conn.RemoteAddr(), Err: os.ErrDeadlineExceeded}
-		}
-		return nil, ctx.Err()
+		return nil, d.doneError(ctx, conn)
 	}
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	return c, nil
+}
+
+// doneError is the error of a use of conn that ctx, which is done, ended.
+func (d *Dialer) doneError(ctx context.Context, conn net.Conn) error {
+	if ctx.Err() == context.DeadlineExceeded {
+		// The error of the deadline of conn, which passes at the same time.
+		return &net.OpError{Op: "read", Net: d.ProxyNetwork, Source: conn.LocalAddr(), Addr: conn.RemoteAddr(), Err: os.ErrDeadlineExceeded}
+	}
+	return ctx.Err()
 }
 
 // closeOnDone closes conn once ctx is done, which ends the handshake on it, whether or not conn has deadlines, until stop
@@ -173,7 +178,7 @@ func closeOnDone(ctx context.Context, conn net.Conn) (stop func() bool) {
 	}
 }
 
-func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, address string) (net.Conn, error) {
+func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, target string) (net.Conn, error) {
 	if deadline, ok := ctx.Deadline(); ok && !deadline.IsZero() {
 		conn.SetDeadline(deadline)
 		defer conn.SetDeadline(time.Time{})
@@ -188,19 +193,19 @@ func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, addres
 	default:
 		return nil, fmt.Errorf("unsupported Command %s", cmd)
 	case ConnectCommand:
-		_, err := d.connectCommand(conn, ConnectCommand, address)
+		_, err := d.connectCommand(conn, ConnectCommand, target)
 		if err != nil {
 			return nil, err
 		}
 		return conn, nil
 	case BindCommand:
-		_, err := d.connectCommand(conn, BindCommand, address)
+		_, err := d.connectCommand(conn, BindCommand, target)
 		if err != nil {
 			return nil, err
 		}
 		return conn, nil
 	case AssociateCommand:
-		targetIP, targetPort, err := splitHostPort(address)
+		targetHost, targetPort, err := splitHostPort(target)
 		if err != nil {
 			return nil, err
 		}
@@ -230,9 +235,12 @@ func (d *Dialer) connect(ctx context.Context, conn net.Conn, cmd Command, addres
 			return nil, err
 		}
 
-		targetAddr := &net.UDPAddr{
-			IP:   net.ParseIP(targetIP),
-			Port: targetPort,
+		var targetAddr net.Addr
+		if ip := net.ParseIP(targetHost); ip == nil && targetHost != "" {
+			// The proxy resolves the name.
+			targetAddr = &address{Name: targetHost, Port: targetPort}
+		} else {
+			targetAddr = &net.UDPAddr{IP: ip, Port: targetPort}
 		}
 		wrapConn, err := newUDPConn(udpConn, proxyAddr, targetAddr, conn)
 		if err != nil {
@@ -377,8 +385,14 @@ func (l *listener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The second reply comes with the connection, which may take any time, so only the context limits it.
+	stop := closeOnDone(l.ctx, conn)
 	addr, err := l.d.readReply(conn)
+	if stop() {
+		return nil, l.d.doneError(l.ctx, conn)
+	}
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	return &connect{Conn: conn, remoteAddr: addr}, nil
