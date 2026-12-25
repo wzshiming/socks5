@@ -8,6 +8,38 @@ import (
 
 var errNotIPAddress = errors.New("source of the datagram is not an IP address")
 
+// addrPortReader and addrPortWriter are what a net.PacketConn other than a *net.UDPConn may implement, as UDPConn does,
+// to spare the net.Addr of each datagram.
+type addrPortReader interface {
+	ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err error)
+}
+
+type addrPortWriter interface {
+	WriteToAddrPort(b []byte, addr netip.AddrPort) (n int, err error)
+}
+
+// ReadFromAddrPort reads as ReadFrom does, from any net.PacketConn, without a net.Addr for the source: the zero AddrPort
+// for one that the proxy tells by name.
+func (c *UDPConn) ReadFromAddrPort(b []byte) (n int, addr netip.AddrPort, err error) {
+	n, addr, _, err = c.readFrom(b)
+	if !addr.IsValid() {
+		addr = netip.AddrPort{}
+	}
+	return n, addr, err
+}
+
+// WriteToAddrPort writes as WriteTo does, to any net.PacketConn, without a net.Addr for the target.
+func (c *UDPConn) WriteToAddrPort(b []byte, addr netip.AddrPort) (n int, err error) {
+	if !addr.IsValid() {
+		return 0, errMissingAddress
+	}
+	err = send(b, func(b []byte) ([]byte, error) { return appendAddrPort(b, addr), nil }, c.writeToProxy)
+	if err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
 // ReadFromUDPAddrPort implements the net.UDPConn ReadFromUDPAddrPort method.
 func (c *UDPConn) ReadFromUDPAddrPort(b []byte) (n int, addr netip.AddrPort, err error) {
 	n, addr, _, err = c.readFromUDPAddrPort(b)

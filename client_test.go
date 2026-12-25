@@ -323,6 +323,69 @@ func (c strictPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	return copy(p, b[:n]), addr, err
 }
 
+// addrPortConn has the methods of an AddrPort, and fails those of a net.Addr.
+type addrPortConn struct {
+	net.PacketConn
+	socket *net.UDPConn
+}
+
+func (addrPortConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, io.ErrUnexpectedEOF }
+func (addrPortConn) WriteTo([]byte, net.Addr) (int, error)  { return 0, io.ErrUnexpectedEOF }
+func (c addrPortConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
+	return c.socket.ReadFromUDPAddrPort(b)
+}
+func (c addrPortConn) WriteToAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	return c.socket.WriteToUDPAddrPort(b, addr)
+}
+
+// Datagrams go to and come from an AddrPort over any net.PacketConn, with no allocation where that takes one too.
+func TestUDPAddrPort(t *testing.T) {
+	raw, relay := listenUDPPair(t)
+	target := netip.MustParseAddrPort("192.0.2.1:53")
+	want := udpPacket(t, target.String(), []byte("ping"))
+	named := append(append([]byte{0, 0, 0, fqdnAddress, 11}, "example.com"...), 0, 53, 'x')
+	b := make([]byte, 100)
+	relay.SetDeadline(time.Now().Add(5 * time.Second))
+	for name, conn := range map[string]net.PacketConn{
+		"socket": raw, "net.Addr": strictPacketConn{raw}, "AddrPort": addrPortConn{raw, raw.(*net.UDPConn)},
+	} {
+		c, err := newUDPConn(conn, relay.LocalAddr(), net.UDPAddrFromAddrPort(target), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw.SetDeadline(time.Now().Add(5 * time.Second))
+		if n, err := c.WriteToAddrPort([]byte("ping"), target); n != 4 || err != nil {
+			t.Fatalf("%s: wrote %d bytes, %v", name, n, err)
+		}
+		if n, _, err := relay.ReadFrom(b); err != nil || !bytes.Equal(b[:n], want) {
+			t.Fatalf("%s: the relay read %x, %v, want %x", name, b[:n], err, want)
+		}
+		if _, err := c.WriteToAddrPort(nil, netip.AddrPort{}); err != errMissingAddress {
+			t.Errorf("%s: a write to no address fails with %v", name, err)
+		}
+		relay.WriteTo(want, raw.LocalAddr())
+		if n, source, err := c.ReadFromAddrPort(b); err != nil || string(b[:n]) != "ping" || source != target {
+			t.Errorf("%s: read %q from %v, %v", name, b[:n], source, err)
+		}
+		relay.WriteTo(named, raw.LocalAddr())
+		if n, source, err := c.ReadFromAddrPort(b); err != nil || string(b[:n]) != "x" || source != (netip.AddrPort{}) {
+			t.Errorf("%s: read %q from %v, %v, want no address of a name", name, b[:n], source, err)
+		}
+		if name == "net.Addr" {
+			continue
+		}
+		full, to := make([]byte, 1<<16), raw.LocalAddr()
+		if allocs := testing.AllocsPerRun(100, func() {
+			c.WriteToAddrPort(full[:4], target)
+			relay.(*net.UDPConn).ReadFromUDPAddrPort(b)
+			relay.WriteTo(want, to)
+			c.ReadFromAddrPort(full)
+		}); allocs != 0 {
+			t.Errorf("%s: a write and a read take %v allocations", name, allocs)
+		}
+	}
+}
+
 // A read into a short buffer cuts the datagram off, over any net.PacketConn, and with the same flags whatever was read before.
 func TestUDPShortRead(t *testing.T) {
 	raw, relay := listenUDPPair(t)
