@@ -223,6 +223,12 @@ func (c *UDPConn) readFrom(p []byte) (n int, addr netip.AddrPort, name string, e
 		return c.readFromUDPAddrPort(p)
 	}
 	// Any other net.PacketConn may fail a read of a datagram that does not fit.
+	if reader, ok := c.PacketConn.(addrPortReader); ok {
+		return receive(p, false, func(b []byte) (int, bool, error) {
+			n, from, err := reader.ReadFromAddrPort(b)
+			return n, unmap(from) == c.proxyAddrPort, err
+		})
+	}
 	return receive(p, false, func(b []byte) (int, bool, error) {
 		n, from, err := c.PacketConn.ReadFrom(b)
 		return n, err == nil && c.isProxy(from), err
@@ -259,13 +265,22 @@ func (c *UDPConn) ReadFromUDP(p []byte) (n int, addr *net.UDPAddr, err error) {
 // WriteTo implements the net.PacketConn WriteTo method.
 func (c *UDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	err = send(p, func(b []byte) ([]byte, error) { return appendNetAddr(b, addr) }, func(b []byte) error {
-		_, err := c.PacketConn.WriteTo(b, c.proxyAddress)
-		return err
+		return c.writeToProxy(b)
 	})
 	if err != nil {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// writeToProxy writes b, a datagram behind its header, to the relay of the proxy.
+func (c *UDPConn) writeToProxy(b []byte) error {
+	if writer, ok := c.PacketConn.(addrPortWriter); ok {
+		_, err := writer.WriteToAddrPort(b, c.proxyAddrPort)
+		return err
+	}
+	_, err := c.PacketConn.WriteTo(b, c.proxyAddress)
+	return err
 }
 
 // WriteToUDP implements the net.UDPConn WriteToUDP method.
