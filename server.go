@@ -47,6 +47,10 @@ type Server struct {
 	Logger Logger
 	// Context is default context
 	Context context.Context
+	// ConnContext optionally modifies the context used for a new connection,
+	// as that of http.Server does: the dials and listens for the connection
+	// get the context it returns. The provided ctx is derived from Context.
+	ConnContext func(ctx context.Context, conn net.Conn) context.Context
 	// BytesPool getting and returning temporary bytes for use by io.CopyBuffer
 	BytesPool BytesPool
 }
@@ -111,6 +115,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 }
 
 func (s *Server) serveConn(conn net.Conn) error {
+	ctx := s.connContext(conn)
 	if s.HandshakeTimeout > 0 {
 		conn.SetDeadline(time.Now().Add(s.HandshakeTimeout))
 	}
@@ -211,7 +216,7 @@ func (s *Server) serveConn(conn net.Conn) error {
 		conn.SetDeadline(time.Time{})
 	}
 
-	err = s.handle(req)
+	err = s.handle(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -219,14 +224,14 @@ func (s *Server) serveConn(conn net.Conn) error {
 	return nil
 }
 
-func (s *Server) handle(req *request) error {
+func (s *Server) handle(ctx context.Context, req *request) error {
 	switch req.Command {
 	case ConnectCommand:
-		return s.handleConnect(req)
+		return s.handleConnect(ctx, req)
 	case BindCommand:
-		return s.handleBind(req)
+		return s.handleBind(ctx, req)
 	case AssociateCommand:
-		return s.handleAssociate(req)
+		return s.handleAssociate(ctx, req)
 	default:
 		if err := sendReply(req.Conn, commandNotSupported, nil); err != nil {
 			return err
@@ -235,8 +240,7 @@ func (s *Server) handle(req *request) error {
 	}
 }
 
-func (s *Server) handleConnect(req *request) error {
-	ctx := s.context()
+func (s *Server) handleConnect(ctx context.Context, req *request) error {
 	target, err := s.proxyDial(ctx, "tcp", req.DestinationAddr.Address())
 	if err != nil {
 		if err := sendReply(req.Conn, errToReply(err), nil); err != nil {
@@ -271,18 +275,21 @@ func (s *Server) handleConnect(req *request) error {
 	return tunnel(ctx, target, req.Conn, buf1, buf2)
 }
 
-func (s *Server) handleBind(req *request) error {
-	ctx := s.context()
+func (s *Server) handleBind(ctx context.Context, req *request) error {
 	addr := req.DestinationAddr.String()
 
 	var listener net.Listener
 	var err error
-	if s.ListenBindReuseTimeout > 0 {
+	// A listener of any port is of the client that asked for it alone.
+	if s.ListenBindReuseTimeout > 0 && req.DestinationAddr.Port != 0 {
 		listener, err = s.reserveListenBind.getOrNew(addr, func() (net.Listener, error) {
 			return s.proxyListenBind(ctx, "tcp", addr)
 		}, s.ListenBindReuseTimeout, s.ListenBindAcceptTimeout, s.Logger)
 	} else {
 		listener, err = s.proxyListenBind(ctx, "tcp", addr)
+		if l, ok := listener.(setDeadline); ok && err == nil && s.ListenBindAcceptTimeout > 0 {
+			l.SetDeadline(time.Now().Add(s.ListenBindAcceptTimeout))
+		}
 	}
 	if err != nil {
 		if err := sendReply(req.Conn, errToReply(err), nil); err != nil {
@@ -338,9 +345,23 @@ func (s *Server) handleBind(req *request) error {
 	return tunnel(ctx, conn, req.Conn, buf1, buf2)
 }
 
-func (s *Server) handleAssociate(req *request) error {
-	ctx := s.context()
+func (s *Server) handleAssociate(ctx context.Context, req *request) error {
 	destinationAddr := req.DestinationAddr.String()
+
+	// Opened before the reply, for a failure to be answered with one.
+	var outgoingConn net.PacketConn
+	if s.ProxyOutgoingListenPacket != nil {
+		var err error
+		outgoingConn, err = s.ProxyOutgoingListenPacket(ctx, "udp", ":0")
+		if err != nil {
+			if err := sendReply(req.Conn, errToReply(err), nil); err != nil {
+				return fmt.Errorf("failed to send reply: %v", err)
+			}
+			return fmt.Errorf("outgoing connect failed: %w", err)
+		}
+		defer outgoingConn.Close()
+	}
+
 	udpConn, err := s.proxyListenPacket(ctx, "udp", destinationAddr)
 	if err != nil {
 		if err := sendReply(req.Conn, errToReply(err), nil); err != nil {
@@ -363,18 +384,9 @@ func (s *Server) handleAssociate(req *request) error {
 		return fmt.Errorf("failed to send reply: %v", err)
 	}
 
-	if s.ProxyOutgoingListenPacket == nil {
+	if outgoingConn == nil {
 		return s.handleAssociateLegacy(ctx, req, udpConn)
 	}
-
-	outgoingConn, err := s.ProxyOutgoingListenPacket(ctx, "udp", ":0")
-	if err != nil {
-		if err := sendReply(req.Conn, errToReply(err), nil); err != nil {
-			return fmt.Errorf("failed to send reply: %v", err)
-		}
-		return fmt.Errorf("outgoing connect failed: %w", err)
-	}
-	defer outgoingConn.Close()
 	return s.handleAssociateWithSeparateConns(ctx, req, udpConn, outgoingConn)
 }
 
@@ -648,6 +660,18 @@ func (s *Server) context() context.Context {
 	return s.Context
 }
 
+// connContext is the context to serve conn with.
+func (s *Server) connContext(conn net.Conn) context.Context {
+	ctx := s.context()
+	if s.ConnContext != nil {
+		ctx = s.ConnContext(ctx, conn)
+		if ctx == nil {
+			panic("ConnContext returned nil")
+		}
+	}
+	return ctx
+}
+
 // sendReply writes a reply at once, so that it takes one packet.
 func sendReply(w io.Writer, resp reply, addr *address) error {
 	b, err := appendAddr([]byte{socks5Version, byte(resp), 0}, addr)
@@ -730,7 +754,16 @@ func (r *reserveListen) getOrNew(key string, newFunc func() (net.Listener, error
 			}
 		}
 	}
-	go reserve.run(reuse, accept, logger)
+	go func() {
+		reserve.run(reuse, accept, logger)
+
+		// Removed as it closes, for the next request to listen anew.
+		r.mut.Lock()
+		delete(r.reservedListeners, key)
+		reserve.base.Close()
+		r.mut.Unlock()
+		close(reserve.conns)
+	}()
 	return &holdListener{r: reserve}, nil
 }
 
@@ -739,11 +772,6 @@ type setDeadline interface {
 }
 
 func (r *reserved) run(reuse, accept time.Duration, logger Logger) {
-	defer func() {
-		r.base.Close()
-		close(r.conns)
-	}()
-
 	for {
 		if accept > 0 {
 			r.base.(setDeadline).SetDeadline(time.Now().Add(accept))
