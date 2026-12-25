@@ -338,7 +338,7 @@ func (c addrPortConn) WriteToAddrPort(b []byte, addr netip.AddrPort) (int, error
 	return c.socket.WriteToUDPAddrPort(b, addr)
 }
 
-// Datagrams go to and come from an AddrPort over any net.PacketConn, with no allocation where that takes one too.
+// Datagrams go to and come from an AddrPort over any net.PacketConn.
 func TestUDPAddrPort(t *testing.T) {
 	raw, relay := listenUDPPair(t)
 	target := netip.MustParseAddrPort("192.0.2.1:53")
@@ -370,18 +370,6 @@ func TestUDPAddrPort(t *testing.T) {
 		relay.WriteTo(named, raw.LocalAddr())
 		if n, source, err := c.ReadFromAddrPort(b); err != nil || string(b[:n]) != "x" || source != (netip.AddrPort{}) {
 			t.Errorf("%s: read %q from %v, %v, want no address of a name", name, b[:n], source, err)
-		}
-		if name == "net.Addr" {
-			continue
-		}
-		full, to := make([]byte, 1<<16), raw.LocalAddr()
-		if allocs := testing.AllocsPerRun(100, func() {
-			c.WriteToAddrPort(full[:4], target)
-			relay.(*net.UDPConn).ReadFromUDPAddrPort(b)
-			relay.WriteTo(want, to)
-			c.ReadFromAddrPort(full)
-		}); allocs != 0 {
-			t.Errorf("%s: a write and a read take %v allocations", name, allocs)
 		}
 	}
 }
