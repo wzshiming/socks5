@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -430,6 +431,197 @@ func BenchmarkUDPConn(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		if _, err := newUDPConn(raw, raw.LocalAddr(), raw.LocalAddr(), nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// scriptedProxy answers a handshake without authentication, and the request with replies.
+func scriptedProxy(t *testing.T, replies ...[]byte) (dial func(context.Context, string, string) (net.Conn, error), closed <-chan struct{}) {
+	t.Helper()
+	near, far := net.Pipe()
+	t.Cleanup(func() { far.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		io.ReadFull(far, make([]byte, 3))
+		far.Write([]byte{socks5Version, byte(noAuth)})
+		io.ReadFull(far, make([]byte, 3))
+		readAddr(far)
+		for _, reply := range replies {
+			far.Write(reply)
+		}
+		io.Copy(io.Discard, far)
+	}()
+	return func(context.Context, string, string) (net.Conn, error) { return near, nil }, done
+}
+
+// A name that the proxy resolves is sent to it, and the answers from the IP it resolved to are read.
+func TestUDPDialName(t *testing.T) {
+	relay, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	reply, err := appendAddrWithStr([]byte{socks5Version, byte(successReply), 0}, relay.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial, _ := scriptedProxy(t, reply)
+	dialer := &Dialer{ProxyDial: dial}
+	conn, err := dialer.Dial("udp", "example.com:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got := conn.RemoteAddr().String(); got != "example.com:53" {
+		t.Errorf("the remote address is %s", got)
+	}
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	relay.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("query")); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 100)
+	n, from, err := relay.ReadFrom(b)
+	if want := udpPacket(t, "example.com:53", []byte("query")); err != nil || !bytes.Equal(b[:n], want) {
+		t.Fatalf("the relay read %q, %v, want %q", b[:n], err, want)
+	}
+	for _, source := range []string{"192.0.2.1:54", "example.org:53", "192.0.2.1:53", "Example.com:53"} {
+		relay.WriteTo(udpPacket(t, source, []byte(source)), from)
+	}
+	for _, want := range []string{"192.0.2.1:53", "Example.com:53"} {
+		if n, err := conn.Read(b); err != nil || string(b[:n]) != want {
+			t.Fatalf("read %q, %v, want %q", b[:n], err, want)
+		}
+	}
+}
+
+// Telling whether a datagram is from the target, for each Read, allocates nothing.
+func TestUDPTargetAllocations(t *testing.T) {
+	raw, relay := listenUDPPair(t)
+	c, err := newUDPConn(raw, relay.LocalAddr(), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, name := netip.MustParseAddrPort("192.0.2.1:53"), ""
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !c.isTarget(source, name) {
+			t.Error("the target is not taken for itself")
+		}
+	}); allocs != 0 {
+		t.Errorf("telling the target takes %v allocations", allocs)
+	}
+}
+
+// A proxy that refuses may close the conn after the code of its reply.
+func TestDialRefusedInShort(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		near, far := net.Pipe()
+		go func() {
+			defer far.Close()
+			io.ReadFull(far, make([]byte, 3))
+			far.Write([]byte{socks5Version, byte(noAuth)})
+			io.ReadFull(far, make([]byte, 3))
+			readAddr(far)
+			far.Write([]byte{socks5Version, byte(hostUnreachable)})
+		}()
+		dialer := &Dialer{ProxyDial: func(context.Context, string, string) (net.Conn, error) { return near, nil }}
+		conn, err := dialer.Dial(network, "192.0.2.1:80")
+		if err == nil {
+			conn.Close()
+			t.Fatalf("the dial of %s succeeds", network)
+		}
+		if want := hostUnreachable.String(); !strings.Contains(err.Error(), want) {
+			t.Errorf("the dial of %s fails with %q, want %q in it", network, err, want)
+		}
+	}
+}
+
+// An Accept that waits for its connection ends with its context, and leaves no conn open when it fails.
+func TestAcceptEnds(t *testing.T) {
+	first := []byte{socks5Version, byte(successReply), 0, ipv4Address, 0, 0, 0, 0, 0, 80}
+	failure := []byte{socks5Version, byte(hostUnreachable), 0}
+	for name, scenario := range map[string]struct {
+		replies [][]byte
+		ctx     func() (context.Context, context.CancelFunc)
+		want    error
+	}{
+		"canceled": {[][]byte{first}, func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(50*time.Millisecond, cancel)
+			return ctx, cancel
+		}, context.Canceled},
+		"past deadline": {[][]byte{first}, func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 50*time.Millisecond)
+		}, os.ErrDeadlineExceeded},
+		"refused": {[][]byte{first, failure}, func() (context.Context, context.CancelFunc) {
+			return context.WithCancel(context.Background())
+		}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dial, closed := scriptedProxy(t, scenario.replies...)
+			ctx, cancel := scenario.ctx()
+			defer cancel()
+			dialer := &Dialer{ProxyDial: dial}
+			listener, err := dialer.Listen(ctx, "tcp", "192.0.2.1:80")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := listener.Accept()
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil || scenario.want != nil && !errors.Is(err, scenario.want) {
+					t.Fatalf("Accept fails with %v, want %v", err, scenario.want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Accept goes on")
+			}
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the conn to the proxy stays open")
+			}
+		})
+	}
+}
+
+// BenchmarkUDPReadWrite is a round trip through the methods of net.Conn.
+func BenchmarkUDPReadWrite(b *testing.B) {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer relay.Close()
+	raw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer raw.Close()
+	c, err := newUDPConn(raw, relay.LocalAddr(), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	local := raw.LocalAddr().(*net.UDPAddr).AddrPort()
+	payload, buf := make([]byte, 1200), make([]byte, 1500)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	for i := 0; i < b.N; i++ {
+		if _, err := c.Write(payload); err != nil {
+			b.Fatal(err)
+		}
+		n, _, err := relay.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := relay.WriteToUDPAddrPort(buf[:n], local); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := c.Read(buf); err != nil {
 			b.Fatal(err)
 		}
 	}

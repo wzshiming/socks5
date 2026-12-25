@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,8 +26,12 @@ type UDPConn struct {
 	proxyAddress *net.UDPAddr
 	// proxyAddrPort is proxyAddress, an IPv4-mapped IP unmapped.
 	proxyAddrPort netip.AddrPort
-	defaultTarget *net.UDPAddr
-	control       net.Conn
+	// defaultTarget is a *net.UDPAddr, or an *address with a name for the proxy to resolve.
+	defaultTarget net.Addr
+	// targetAddrPort and targetName are defaultTarget as receive returns it.
+	targetAddrPort netip.AddrPort
+	targetName     string
+	control        net.Conn
 	net.PacketConn
 }
 
@@ -64,18 +69,27 @@ func newUDPConn(raw net.PacketConn, proxyAddress net.Addr, defaultTarget net.Add
 	if err != nil {
 		return nil, err
 	}
-	defaultTargetAddr, err := convertToUDPAddr(defaultTarget)
-	if err != nil {
-		return nil, err
-	}
 
 	conn := &UDPConn{
 		PacketConn:    raw,
 		proxyAddress:  proxyAddr,
 		proxyAddrPort: unmap(proxyAddr.AddrPort()),
-		defaultTarget: defaultTargetAddr,
 		control:       control,
 	}
+	if a, ok := defaultTarget.(*address); ok && a.IP == nil && a.Name != "" {
+		conn.defaultTarget = a
+		conn.targetAddrPort = netip.AddrPortFrom(netip.Addr{}, uint16(a.Port))
+		conn.targetName = a.Name
+		return conn, nil
+	}
+	targetAddr, err := convertToUDPAddr(defaultTarget)
+	if err != nil {
+		return nil, err
+	}
+	conn.defaultTarget = targetAddr
+	target := targetAddr.AddrPort()
+	// The addresses of SOCKS5 have no zone.
+	conn.targetAddrPort = netip.AddrPortFrom(target.Addr().Unmap().WithZone(""), target.Port())
 	return conn, nil
 }
 
@@ -203,14 +217,30 @@ func udpAddr(addr netip.AddrPort) *net.UDPAddr {
 	return &net.UDPAddr{IP: addr.Addr().AsSlice(), Port: int(addr.Port())}
 }
 
-// ReadFrom implements the net.PacketConn ReadFrom method.
-func (c *UDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+// readFrom reads a datagram from any net.PacketConn, and returns its source as receive does.
+func (c *UDPConn) readFrom(p []byte) (n int, addr netip.AddrPort, name string, err error) {
+	if _, ok := c.PacketConn.(*net.UDPConn); ok {
+		return c.readFromUDPAddrPort(p)
+	}
 	// Any other net.PacketConn may fail a read of a datagram that does not fit.
-	udpConn, _ := c.PacketConn.(*net.UDPConn)
-	n, source, name, err := receive(p, udpConn != nil && socketTruncates, func(b []byte) (int, bool, error) {
+	return receive(p, false, func(b []byte) (int, bool, error) {
 		n, from, err := c.PacketConn.ReadFrom(b)
 		return n, err == nil && c.isProxy(from), err
 	})
+}
+
+// isTarget tells whether a datagram from addr, or name, is from the default target.
+func (c *UDPConn) isTarget(addr netip.AddrPort, name string) bool {
+	if c.targetName == "" {
+		return addr == c.targetAddrPort && name == ""
+	}
+	// Only the proxy knows the IP it resolved the name to, and that may differ between datagrams.
+	return addr.Port() == c.targetAddrPort.Port() && (addr.Addr().IsValid() || strings.EqualFold(name, c.targetName))
+}
+
+// ReadFrom implements the net.PacketConn ReadFrom method.
+func (c *UDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+	n, source, name, err := c.readFrom(p)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -246,14 +276,15 @@ func (c *UDPConn) WriteToUDP(p []byte, addr *net.UDPAddr) (n int, err error) {
 	return c.WriteTo(p, addr)
 }
 
-// Read implements the net.Conn Read method.
+// Read implements the net.Conn Read method. It passes over datagrams that are not from the target. Of a target that the
+// proxy resolves, that is told by the port alone.
 func (c *UDPConn) Read(b []byte) (int, error) {
 	for {
-		n, addr, err := c.ReadFrom(b)
+		n, addr, name, err := c.readFrom(b)
 		if err != nil {
 			return 0, err
 		}
-		if addr.String() == c.defaultTarget.String() {
+		if c.isTarget(addr, name) {
 			return n, nil
 		}
 	}
