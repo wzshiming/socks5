@@ -49,7 +49,8 @@ type Server struct {
 	Context context.Context
 	// ConnContext optionally modifies the context used for a new connection,
 	// as that of http.Server does: the dials and listens for the connection
-	// get the context it returns. The provided ctx is derived from Context.
+	// get the context it returns, or Context if that is nil. The provided ctx
+	// is Context.
 	ConnContext func(ctx context.Context, conn net.Conn) context.Context
 	// BytesPool getting and returning temporary bytes for use by io.CopyBuffer
 	BytesPool BytesPool
@@ -664,9 +665,8 @@ func (s *Server) context() context.Context {
 func (s *Server) connContext(conn net.Conn) context.Context {
 	ctx := s.context()
 	if s.ConnContext != nil {
-		ctx = s.ConnContext(ctx, conn)
-		if ctx == nil {
-			panic("ConnContext returned nil")
+		if connCtx := s.ConnContext(ctx, conn); connCtx != nil {
+			return connCtx
 		}
 	}
 	return ctx
