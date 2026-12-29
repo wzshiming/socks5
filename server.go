@@ -251,12 +251,12 @@ func (s *Server) handleConnect(ctx context.Context, req *request) error {
 	}
 	defer target.Close()
 
-	localAddr := target.LocalAddr()
-	local, ok := localAddr.(*net.TCPAddr)
-	if !ok {
-		return fmt.Errorf("connect to %v failed: local address is %s://%s", req.DestinationAddr, localAddr.Network(), localAddr.String())
+	// The target of a proxy that is not reached by TCP, as one behind a command
+	// or QUIC, has no address that SOCKS can express: the zero one is sent then.
+	var bind address
+	if local, ok := target.LocalAddr().(*net.TCPAddr); ok {
+		bind = address{IP: local.IP, Port: local.Port}
 	}
-	bind := address{IP: local.IP, Port: local.Port}
 	if err := sendReply(req.Conn, successReply, &bind); err != nil {
 		return fmt.Errorf("failed to send reply: %v", err)
 	}
