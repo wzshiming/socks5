@@ -345,13 +345,17 @@ type closeWriter interface {
 // When one of them is done with sending, the other one is notified by
 // shutting down the writing side of it if that is supported, and the
 // data in the other direction is still relayed until that is done too.
-func tunnel(ctx context.Context, c1, c2 io.ReadWriteCloser, buf1, buf2 []byte) error {
+//
+// Each direction takes a buffer of its own from pool and returns it once it
+// is done with it, which may be after tunnel returned: that does not wait for
+// a direction whose connection it closed.
+func tunnel(ctx context.Context, c1, c2 io.ReadWriteCloser, pool BytesPool) error {
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- relay(c1, c2, buf1)
+		errCh <- relay(c1, c2, pool)
 	}()
 	go func() {
-		errCh <- relay(c2, c1, buf2)
+		errCh <- relay(c2, c1, pool)
 	}()
 	defer func() {
 		_ = c1.Close()
@@ -374,8 +378,10 @@ func tunnel(ctx context.Context, c1, c2 io.ReadWriteCloser, buf1, buf2 []byte) e
 	return nil
 }
 
-func relay(dst io.Writer, src io.Reader, buf []byte) error {
+func relay(dst io.Writer, src io.Reader, pool BytesPool) error {
+	buf := getBytes(pool)
 	_, err := io.CopyBuffer(dst, src, buf)
+	putBytes(pool, buf)
 	if err != nil {
 		return err
 	}
@@ -390,4 +396,17 @@ func relay(dst io.Writer, src io.Reader, buf []byte) error {
 type BytesPool interface {
 	Get() []byte
 	Put([]byte)
+}
+
+func getBytes(p BytesPool) []byte {
+	if p != nil {
+		return p.Get()
+	}
+	return make([]byte, 32*1024)
+}
+
+func putBytes(p BytesPool, d []byte) {
+	if p != nil {
+		p.Put(d)
+	}
 }
