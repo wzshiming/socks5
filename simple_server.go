@@ -46,6 +46,7 @@ func NewSimpleServer(addr string) (*SimpleServer, error) {
 	s.Address = host
 	s.Network = "tcp"
 	s.ListenBindReuseTimeout = time.Second / 2
+	s.HandshakeTimeout = 10 * time.Second
 	return s, nil
 }
 
