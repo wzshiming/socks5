@@ -368,6 +368,10 @@ func (s *Server) handleAssociate(ctx context.Context, req *request) error {
 }
 
 func (s *Server) handleAssociateLegacy(ctx context.Context, req *request, udpConn net.PacketConn) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	forwarder := newUDPForwarder(ctx, udpConn, s.Logger)
+
 	go func() {
 		var buf [1]byte
 		for {
@@ -411,38 +415,7 @@ func (s *Server) handleAssociateLegacy(ctx context.Context, req *request, udpCon
 				}
 				continue
 			}
-			var targetIP net.IP
-			if targetAddr.IP != nil {
-				targetIP = targetAddr.IP
-			} else if targetAddr.Name != "" {
-				ips, err := net.LookupIP(targetAddr.Name)
-				if err != nil {
-					if s.Logger != nil {
-						s.Logger.Println(fmt.Errorf("failed to resolve %s: %w", targetAddr.Name, err))
-					}
-					continue
-				}
-				if len(ips) == 0 {
-					if s.Logger != nil {
-						s.Logger.Println(fmt.Errorf("no IP addresses found for %s", targetAddr.Name))
-					}
-					continue
-				}
-				targetIP = ips[0]
-				if s.Logger != nil {
-					s.Logger.Println(fmt.Sprintf("Resolved %s to %v", targetAddr.Name, targetIP))
-				}
-			} else {
-				if s.Logger != nil {
-					s.Logger.Println(fmt.Errorf("no valid address in UDP packet"))
-				}
-				continue
-			}
-			target := &net.UDPAddr{
-				IP:   targetIP,
-				Port: targetAddr.Port,
-			}
-			_, err = udpConn.WriteTo(reader.Bytes(), target)
+			err = forwarder.forward(reader.Bytes(), targetAddr)
 			if err != nil {
 				return err
 			}
@@ -478,6 +451,9 @@ func (s *Server) handleAssociateLegacy(ctx context.Context, req *request, udpCon
 }
 
 func (s *Server) handleAssociateWithSeparateConns(ctx context.Context, req *request, udpConn, outgoingConn net.PacketConn) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	forwarder := newUDPForwarder(ctx, outgoingConn, s.Logger)
 	errChan := make(chan error, 3)
 
 	go func() {
@@ -570,38 +546,7 @@ func (s *Server) handleAssociateWithSeparateConns(ctx context.Context, req *requ
 				}
 				continue
 			}
-			var targetIP net.IP
-			if targetAddr.IP != nil {
-				targetIP = targetAddr.IP
-			} else if targetAddr.Name != "" {
-				ips, err := net.LookupIP(targetAddr.Name)
-				if err != nil {
-					if s.Logger != nil {
-						s.Logger.Println(fmt.Errorf("failed to resolve %s: %w", targetAddr.Name, err))
-					}
-					continue
-				}
-				if len(ips) == 0 {
-					if s.Logger != nil {
-						s.Logger.Println(fmt.Errorf("no IP addresses found for %s", targetAddr.Name))
-					}
-					continue
-				}
-				targetIP = ips[0]
-				if s.Logger != nil {
-					s.Logger.Println(fmt.Sprintf("Resolved %s to %v", targetAddr.Name, targetIP))
-				}
-			} else {
-				if s.Logger != nil {
-					s.Logger.Println(fmt.Errorf("no valid address in UDP packet"))
-				}
-				continue
-			}
-			target := &net.UDPAddr{
-				IP:   targetIP,
-				Port: targetAddr.Port,
-			}
-			_, err = outgoingConn.WriteTo(reader.Bytes(), target)
+			err = forwarder.forward(reader.Bytes(), targetAddr)
 			if err != nil {
 				errChan <- err
 				return
