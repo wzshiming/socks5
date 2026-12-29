@@ -261,19 +261,7 @@ func (s *Server) handleConnect(ctx context.Context, req *request) error {
 		return fmt.Errorf("failed to send reply: %v", err)
 	}
 
-	var buf1, buf2 []byte
-	if s.BytesPool != nil {
-		buf1 = s.BytesPool.Get()
-		buf2 = s.BytesPool.Get()
-		defer func() {
-			s.BytesPool.Put(buf1)
-			s.BytesPool.Put(buf2)
-		}()
-	} else {
-		buf1 = make([]byte, 32*1024)
-		buf2 = make([]byte, 32*1024)
-	}
-	return tunnel(ctx, target, req.Conn, buf1, buf2)
+	return tunnel(ctx, target, req.Conn, s.BytesPool)
 }
 
 func (s *Server) handleBind(ctx context.Context, req *request) error {
@@ -331,19 +319,7 @@ func (s *Server) handleBind(ctx context.Context, req *request) error {
 		return fmt.Errorf("failed to send reply: %v", err)
 	}
 
-	var buf1, buf2 []byte
-	if s.BytesPool != nil {
-		buf1 = s.BytesPool.Get()
-		buf2 = s.BytesPool.Get()
-		defer func() {
-			s.BytesPool.Put(buf1)
-			s.BytesPool.Put(buf2)
-		}()
-	} else {
-		buf1 = make([]byte, 32*1024)
-		buf2 = make([]byte, 32*1024)
-	}
-	return tunnel(ctx, conn, req.Conn, buf1, buf2)
+	return tunnel(ctx, conn, req.Conn, s.BytesPool)
 }
 
 func (s *Server) handleAssociate(ctx context.Context, req *request) error {
