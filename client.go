@@ -420,3 +420,11 @@ type connect struct {
 func (c *connect) RemoteAddr() net.Addr {
 	return c.remoteAddr
 }
+
+// CloseWrite shuts down the writing side of the connection if it is supported.
+func (c *connect) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
